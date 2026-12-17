@@ -68,9 +68,24 @@ public class SSHProcessManager
             var info = new FileInfo(file);
             if (info.Exists && info.Length > MaxLogFileBytes)
                 File.Delete(file);
-            File.AppendAllText(file, text);
+            File.AppendAllText(file, StampTimestamp(text));
         }
         catch { }
+    }
+
+    // Prefixes every non-empty line with a date+time stamp so the on-disk log
+    // shows when each event happened (ssh output itself carries no timestamps).
+    private static string StampTimestamp(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        var ts = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ";
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Length > 0)
+                lines[i] = ts + lines[i];
+        }
+        return string.Join("\n", lines);
     }
 
     private static void ClearLogFile(Guid id)
@@ -230,13 +245,17 @@ public class SSHProcessManager
 
         var sshExe = FindSshExe();
         Logs[id] = ""; // Initialize log before BuildArguments (which may append warnings)
-        ClearLogFile(id);
         var args = BuildArguments(config);
         var cmdLine = string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
 
         // Prepend command line to any warnings from BuildArguments
         var warnings = Logs.TryGetValue(id, out var preLog) ? preLog : "";
         Logs[id] = $"$ {sshExe} {cmdLine}\n\n{warnings}";
+
+        // Persistent log: cleared after argument building so the command line
+        // comes first, followed by any warnings from BuildArguments.
+        ClearLogFile(id);
+        AppendLogToFile(id, $"$ {sshExe} {cmdLine}\n\n{warnings}\n");
 
         var process = new Process();
         process.StartInfo.FileName = sshExe;
