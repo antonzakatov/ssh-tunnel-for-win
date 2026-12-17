@@ -190,7 +190,66 @@ public class SSHProcessManager
             _isNetworkAvailable = true;
             if (_pendingReconnect.Count > 0)
                 ReconnectPending();
+
+            // A network change (Wi-Fi re-association, VPN up/down) can leave
+            // established tunnels dead while ssh has not noticed yet. Probe the
+            // hosts of connected tunnels and restart the ones that no longer
+            // answer, instead of waiting ~90 s for ServerAlive to time out.
+            CheckConnectionsAfterNetworkChange();
         });
+    }
+
+    private void CheckConnectionsAfterNetworkChange()
+    {
+        foreach (var (id, config) in _reconnectConfigs.ToList())
+        {
+            if (_status.GetState(id) != ConnectionState.Connected) continue;
+            if (!_processes.TryGetValue(id, out var process) || process.HasExited) continue;
+            if (string.IsNullOrEmpty(config.Host) || config.Port == 0) continue;
+
+            // A direct TCP probe is meaningless when the connection goes through
+            // a jump host or proxy command.
+            var extra = config.AdditionalArgs ?? "";
+            if (extra.Contains("-J", StringComparison.OrdinalIgnoreCase)
+                || extra.Contains("ProxyCommand", StringComparison.OrdinalIgnoreCase)
+                || extra.Contains("ProxyJump", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var host = config.Host;
+            var port = (int)config.Port;
+            Task.Run(async () =>
+            {
+                var reachable = await IsHostReachableAsync(host, port);
+                InvokeUi(() =>
+                {
+                    // Only act if this is still the same tunnel attempt.
+                    if (!_processes.TryGetValue(id, out var p) || !ReferenceEquals(p, process) || p.HasExited)
+                        return;
+                    if (_status.GetState(id) != ConnectionState.Connected)
+                        return;
+                    if (reachable) return;
+
+                    AppendToLog(id, "[WARN] Host unreachable after network change - restarting tunnel.\n");
+                    LogChanged?.Invoke(id);
+                    try { p.Kill(); } catch { }
+                });
+            });
+        }
+    }
+
+    private static async Task<bool> IsHostReachableAsync(string host, int port)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await client.ConnectAsync(host, port, cts.Token);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public List<ushort> CheckPortConflicts(SSHTunnelConfig config)
@@ -217,7 +276,10 @@ public class SSHProcessManager
     private void ConnectInternal(SSHTunnelConfig config, bool resetRetries)
     {
         var id = config.Id;
-        if (_status.GetState(id).IsActive()) return;
+        // Block duplicate attempts while a tunnel is actually connecting or up,
+        // but allow starting a fresh attempt from Reconnecting (the retry timer
+        // fires while the state is Reconnecting) and from Error/Disconnected.
+        if (_status.GetState(id) is ConnectionState.Connecting or ConnectionState.Connected) return;
 
         _reconnectConfigs[id] = config;
         _pendingReconnect.Remove(id);
