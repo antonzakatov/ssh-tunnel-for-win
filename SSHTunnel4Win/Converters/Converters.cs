@@ -16,6 +16,7 @@ public class ConnectionStateToColorConverter : IValueConverter
             ConnectionState.Disconnected => Brushes.Gray,
             ConnectionState.Connecting => Brushes.Gold,
             ConnectionState.Connected => Brushes.Green,
+            ConnectionState.Reconnecting => Brushes.Orange,
             ConnectionState.Error => Brushes.Red,
             _ => Brushes.Gray
         } : Brushes.Gray;
@@ -32,6 +33,7 @@ public class ConnectionStateToLabelConverter : IValueConverter
             ConnectionState.Disconnected => Strings.Disconnected,
             ConnectionState.Connecting => Strings.Connecting,
             ConnectionState.Connected => Strings.Connected,
+            ConnectionState.Reconnecting => Strings.Reconnecting,
             ConnectionState.Error => Strings.Error,
             _ => ""
         } : "";

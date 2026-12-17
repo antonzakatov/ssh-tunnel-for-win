@@ -126,6 +126,9 @@ public partial class AppSettings : ObservableObject
                 if (exePath != null)
                 {
                     key.SetValue(RUN_KEY, $"\"{exePath}\"");
+                    // Remove the legacy value written by older app versions,
+                    // otherwise the app launches twice at login.
+                    key.DeleteValue("SSHTunnel4Win", throwOnMissingValue: false);
                 }
             }
             else

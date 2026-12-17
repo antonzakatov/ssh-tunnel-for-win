@@ -8,13 +8,14 @@ public enum ConnectionState
     Disconnected,
     Connecting,
     Connected,
+    Reconnecting,
     Error
 }
 
 public static class ConnectionStateExtensions
 {
     public static bool IsActive(this ConnectionState state) =>
-        state is ConnectionState.Connecting or ConnectionState.Connected;
+        state is ConnectionState.Connecting or ConnectionState.Connected or ConnectionState.Reconnecting;
 }
 
 public class TunnelStatus

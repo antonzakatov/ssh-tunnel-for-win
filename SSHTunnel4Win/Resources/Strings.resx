@@ -46,6 +46,9 @@
   <data name="AutoConnectOnLaunch" xml:space="preserve">
     <value>Auto-connect on launch</value>
   </data>
+  <data name="AutoReconnectInProgress" xml:space="preserve">
+    <value>Auto-reconnect is enabled; the app will keep retrying automatically.</value>
+  </data>
   <data name="AutoReconnectOnDisconnect" xml:space="preserve">
     <value>Auto-reconnect on disconnect</value>
   </data>
@@ -351,6 +354,9 @@
   </data>
   <data name="ReconnectAll" xml:space="preserve">
     <value>Reconnect All</value>
+  </data>
+  <data name="Reconnecting" xml:space="preserve">
+    <value>Reconnecting...</value>
   </data>
   <data name="Reload" xml:space="preserve">
     <value>Reload</value>

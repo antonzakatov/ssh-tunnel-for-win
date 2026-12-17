@@ -32,6 +32,7 @@ public static class Strings
     public static string Apply => ResourceManager.GetString("Apply") ?? "";
     public static string Authentication => ResourceManager.GetString("Authentication") ?? "";
     public static string AutoConnectOnLaunch => ResourceManager.GetString("AutoConnectOnLaunch") ?? "";
+    public static string AutoReconnectInProgress => ResourceManager.GetString("AutoReconnectInProgress") ?? "";
     public static string AutoReconnectOnDisconnect => ResourceManager.GetString("AutoReconnectOnDisconnect") ?? "";
     public static string BrowseBtn => ResourceManager.GetString("BrowseBtn") ?? "";
     public static string BuyMeACoffee => ResourceManager.GetString("BuyMeACoffee") ?? "";
@@ -134,6 +135,7 @@ public static class Strings
     public static string Refresh => ResourceManager.GetString("Refresh") ?? "";
     public static string Reconnect => ResourceManager.GetString("Reconnect") ?? "";
     public static string ReconnectAll => ResourceManager.GetString("ReconnectAll") ?? "";
+    public static string Reconnecting => ResourceManager.GetString("Reconnecting") ?? "";
     public static string Reload => ResourceManager.GetString("Reload") ?? "";
     public static string RemoteHost => ResourceManager.GetString("RemoteHost") ?? "";
     public static string RemotePort => ResourceManager.GetString("RemotePort") ?? "";

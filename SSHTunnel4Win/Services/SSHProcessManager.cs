@@ -12,6 +12,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using SSHTunnel4Win.Models;
+using SSHTunnel4Win.Resources;
 
 namespace SSHTunnel4Win.Services;
 
@@ -38,6 +39,9 @@ public class SSHProcessManager
     // Cap the retained log to keep memory bounded and TextBox rendering cheap.
     private const int MaxLogLength = 200_000;
 
+    // Cap the on-disk log so a long-running tunnel cannot fill the disk.
+    private const long MaxLogFileBytes = 2_000_000;
+
     private void AppendToLog(Guid id, string text)
     {
         var log = Logs.TryGetValue(id, out var existing) ? existing + text : text;
@@ -49,6 +53,38 @@ public class SSHProcessManager
             log = nl >= 0 ? log[(nl + 1)..] : log[cut..];
         }
         Logs[id] = log;
+        AppendLogToFile(id, text);
+    }
+
+    private static void AppendLogToFile(Guid id, string text)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "SSHTunnel", "logs");
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, $"{id}.log");
+            var info = new FileInfo(file);
+            if (info.Exists && info.Length > MaxLogFileBytes)
+                File.Delete(file);
+            File.AppendAllText(file, text);
+        }
+        catch { }
+    }
+
+    private static void ClearLogFile(Guid id)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "SSHTunnel", "logs");
+            var file = Path.Combine(dir, $"{id}.log");
+            if (File.Exists(file))
+                File.Delete(file);
+        }
+        catch { }
     }
 
     public SSHProcessManager(TunnelStatus status)
@@ -177,10 +213,24 @@ public class SSHProcessManager
             _manualDisconnects.Remove(id);
         }
 
+        // Launching ssh while the network is down only produces a fast exit 255
+        // ("Could not resolve hostname" / "Network is unreachable") and a scary
+        // error in the UI. Wait for the network instead: the pending-reconnect
+        // machinery (or a network event) will start the real attempt.
+        if (!_isNetworkAvailable)
+        {
+            AppendToLog(id, "[INFO] Network unavailable - waiting for the network before connecting.\n");
+            LogChanged?.Invoke(id);
+            _pendingReconnect.Add(id);
+            ScheduleReconnect(id);
+            return;
+        }
+
         _status.SetState(id, ConnectionState.Connecting);
 
         var sshExe = FindSshExe();
         Logs[id] = ""; // Initialize log before BuildArguments (which may append warnings)
+        ClearLogFile(id);
         var args = BuildArguments(config);
         var cmdLine = string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
 
@@ -222,6 +272,8 @@ public class SSHProcessManager
             {
                 AppendToLog(id, e.Data + "\n");
                 LogChanged?.Invoke(id);
+                if (IsSessionStartedMarker(e.Data))
+                    MarkConnected(id);
             });
         };
 
@@ -232,6 +284,8 @@ public class SSHProcessManager
             {
                 AppendToLog(id, e.Data + "\n");
                 LogChanged?.Invoke(id);
+                if (IsSessionStartedMarker(e.Data))
+                    MarkConnected(id);
             });
         };
 
@@ -254,14 +308,17 @@ public class SSHProcessManager
                 }
                 else
                 {
-                    var wasConnecting = _status.GetState(id) == ConnectionState.Connecting;
+                    var state = _status.GetState(id);
+                    // "Connecting" or "Reconnecting" means the tunnel never got
+                    // established; a failure after that is an unexpected drop.
+                    var wasConnecting = state is ConnectionState.Connecting or ConnectionState.Reconnecting;
 
                     // Include last lines of SSH log in error message
                     var lastLog = "";
                     if (Logs.TryGetValue(id, out var fullLog) && !string.IsNullOrEmpty(fullLog))
                     {
                         var lines = fullLog.TrimEnd('\n').Split('\n');
-                        lastLog = string.Join("\n", lines.Length > 5 ? lines[^5..] : lines);
+                        lastLog = string.Join("\n", lines.Length > 10 ? lines[^10..] : lines);
                     }
                     var msg = $"Connection failed (exit {process.ExitCode})";
                     if (!string.IsNullOrEmpty(lastLog)) msg += "\n" + lastLog;
@@ -275,8 +332,12 @@ public class SSHProcessManager
                         && cfg.AutoReconnect
                         && !IsAuthFailure(lastLog);
 
+                    if (autoRetry)
+                        msg += "\n" + Strings.AutoReconnectInProgress;
+
                     _status.SetState(id,
-                        wasConnecting ? ConnectionState.Error : ConnectionState.Disconnected,
+                        autoRetry ? ConnectionState.Reconnecting
+                            : wasConnecting ? ConnectionState.Error : ConnectionState.Disconnected,
                         wasConnecting ? msg : "");
 
                     if (autoRetry)
@@ -299,10 +360,14 @@ public class SSHProcessManager
             process.BeginErrorReadLine();
             _processes[id] = process;
 
-            // Timer-based connection detection: 3 seconds
+            // Connection detection: ssh -v prints "Entering interactive session."
+            // once the tunnel is fully established, which marks the tunnel Connected
+            // (see MarkConnected). This timer is only a fallback for cases where the
+            // marker never appears. 20 s > ConnectTimeout (15 s), so failures are
+            // detected by the Exited handler before this timer can lie about success.
             var cts = new CancellationTokenSource();
             _connectTimers[id] = cts;
-            Task.Delay(3000, cts.Token).ContinueWith(t =>
+            Task.Delay(20000, cts.Token).ContinueWith(t =>
             {
                 if (t.IsCanceled) return;
                 InvokeUi(() =>
@@ -371,6 +436,13 @@ public class SSHProcessManager
             Connect(config);
             return;
         }
+        // Reconnecting means there is no live ssh process to kill, and Disconnect
+        // would never trigger the Exited handler that starts the new attempt.
+        if (_status.GetState(id) == ConnectionState.Reconnecting)
+        {
+            Connect(config);
+            return;
+        }
         _pendingImmediateReconnect[id] = config;
         Disconnect(id);
     }
@@ -401,6 +473,14 @@ public class SSHProcessManager
             {
                 if (!_pendingReconnect.Contains(id)) return;
                 if (!_reconnectConfigs.TryGetValue(id, out var cfg)) return;
+                if (!_isNetworkAvailable)
+                {
+                    // Still offline: keep polling without escalating the backoff.
+                    // Network events normally take care of this; the poll is a
+                    // safety net for adapters that stay "up" without connectivity.
+                    ScheduleReconnect(id);
+                    return;
+                }
                 _retryCounts[id] = count + 1;
                 // Do not reset the retry count - that would restart the backoff
                 // escalation on every failed attempt.
@@ -408,6 +488,26 @@ public class SSHProcessManager
             });
         });
     }
+
+    /// <summary>
+    /// Marks a tunnel Connected once ssh reports the session is up. Called from
+    /// the stdout/stderr handlers on the UI thread. The marker is printed by
+    /// "ssh -N -v" after authentication and after the port forwards are bound,
+    /// so it is a reliable signal that the tunnel actually works.
+    /// </summary>
+    private void MarkConnected(Guid id)
+    {
+        if (_connectTimers.TryGetValue(id, out var cts))
+        {
+            cts.Cancel();
+            _connectTimers.Remove(id);
+        }
+        if (_processes.TryGetValue(id, out var p) && !p.HasExited)
+            _status.SetState(id, ConnectionState.Connected);
+    }
+
+    private static bool IsSessionStartedMarker(string line) =>
+        line.Contains("Entering interactive session.", StringComparison.Ordinal);
 
     private void ReconnectPending()
     {
@@ -419,8 +519,19 @@ public class SSHProcessManager
         }
     }
 
+    /// <summary>
+    /// Failures that can never be fixed by retrying: wrong credentials, changed
+    /// host keys, or unreadable key files. Note that a plain "Load key ... invalid
+    /// format" is NOT included - it is a warning and ssh falls back to other keys.
+    /// </summary>
     private static bool IsAuthFailure(string log) =>
-        log.Contains("Permission denied", StringComparison.OrdinalIgnoreCase);
+        log.Contains("Permission denied", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("Host key verification failed", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("REMOTE HOST IDENTIFICATION HAS CHANGED", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("Too many authentication failures", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("UNPROTECTED PRIVATE KEY FILE", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("Bad owner or permissions", StringComparison.OrdinalIgnoreCase)
+        || log.Contains("Permissions for", StringComparison.OrdinalIgnoreCase);
 
     private void CancelReconnectTimer(Guid id)
     {
@@ -458,8 +569,9 @@ public class SSHProcessManager
             case AuthMethod.IdentityFile:
                 if (!string.IsNullOrEmpty(config.IdentityFile))
                 {
-                    var keyPath = ResolveKeyFile(config.IdentityFile, config.Id);
-                    args.AddRange(new[] { "-i", keyPath });
+                    var keyPath = ResolveIdentityFile(config.IdentityFile, config.Id);
+                    if (!string.IsNullOrEmpty(keyPath))
+                        args.AddRange(new[] { "-i", keyPath });
                 }
                 args.AddRange(new[] { "-o", "PasswordAuthentication=no" });
                 break;
@@ -517,6 +629,32 @@ public class SSHProcessManager
     {
         var scriptPath = Path.Combine(Path.GetTempPath(), $"sshtunnel-askpass-{configId}.cmd");
         try { File.Delete(scriptPath); } catch { }
+    }
+
+    /// <summary>
+    /// Validates the configured identity file before handing it to ssh.
+    /// A public key (*.pub) cannot be used with -i: ssh only warns about the
+    /// invalid format and then falls back to default keys / ssh-agent, which is
+    /// confusing. Prefer the private counterpart; otherwise skip -i entirely.
+    /// </summary>
+    private string ResolveIdentityFile(string identityFile, Guid configId)
+    {
+        if (!identityFile.EndsWith(".pub", StringComparison.OrdinalIgnoreCase))
+            return ResolveKeyFile(identityFile, configId);
+
+        var privatePath = identityFile[..^4];
+        if (File.Exists(privatePath))
+        {
+            AppendLog(configId,
+                $"[WARN] IdentityFile points to a public key ({identityFile}); " +
+                $"using the private key ({privatePath}) instead.\n");
+            return ResolveKeyFile(privatePath, configId);
+        }
+
+        AppendLog(configId,
+            $"[WARN] IdentityFile points to a public key ({identityFile}) and the " +
+            "private key was not found. Skipping -i and relying on default keys/ssh-agent.\n");
+        return "";
     }
 
     /// <summary>
